@@ -3,6 +3,7 @@ const assert = require("node:assert");
 const {
   resolveEffort, resolveContextFlags, formatProjectContext,
   clampScore, validateScores, barLevel, safeJsonParse, parseOptimize,
+  parseAnswer, buildAnswer, joinOptions, listNumbers,
 } = require("../lib");
 
 test("resolveEffort maps flags and strips them from argv", () => {
@@ -89,4 +90,69 @@ test("parseOptimize falls back to raw text when unstructured", () => {
   const r = parseOptimize("just some prompt text");
   assert.equal(r.optimizedPrompt, "just some prompt text");
   assert.deepEqual(r.tips, []);
+});
+
+test("parseAnswer handles the control keys and a plain pick", () => {
+  assert.deepEqual(parseAnswer("f", 4), { kind: "finish" });
+  assert.deepEqual(parseAnswer(" R ", 4), { kind: "reject" });
+  assert.deepEqual(parseAnswer("", 4), { kind: "empty" });
+  assert.deepEqual(parseAnswer("2", 4), { kind: "option", index: 2, note: "" });
+  assert.deepEqual(parseAnswer("2.", 4), { kind: "option", index: 2, note: "" });
+});
+
+test("parseAnswer keeps a note typed on the same line as the pick", () => {
+  assert.deepEqual(
+    parseAnswer("2 but with some inspo from 3", 4),
+    { kind: "option", index: 2, note: "but with some inspo from 3" }
+  );
+  assert.deepEqual(
+    parseAnswer("2 - secret of mana, dragon quest 3", 4),
+    { kind: "option", index: 2, note: "secret of mana, dragon quest 3" }
+  );
+});
+
+test("parseAnswer treats the last option as free text, inline or on the next line", () => {
+  assert.deepEqual(parseAnswer("5", 4), { kind: "askFreeform" });
+  assert.deepEqual(parseAnswer("5 a mix of 8-bit and 16-bit", 4), { kind: "freeform", text: "a mix of 8-bit and 16-bit" });
+  assert.deepEqual(parseAnswer("pre-3d zelda", 4), { kind: "freeform", text: "pre-3d zelda" });
+});
+
+test("parseAnswer takes several numbers as several picks, not just the first", () => {
+  assert.deepEqual(parseAnswer("2-3-4", 4), { kind: "options", numbers: [2, 3, 4] });
+  assert.deepEqual(parseAnswer("2, 3", 4), { kind: "options", numbers: [2, 3] });
+  assert.deepEqual(parseAnswer("1 and 4", 4), { kind: "options", numbers: [1, 4] });
+});
+
+test("parseAnswer flags a number that isn't on the menu", () => {
+  assert.deepEqual(parseAnswer("9", 4), { kind: "unclear", numbers: [9] });
+});
+
+test("parseAnswer doesn't mistake a number inside their own words for a pick", () => {
+  assert.deepEqual(parseAnswer("1990s pixel art", 4), { kind: "freeform", text: "1990s pixel art" });
+  assert.deepEqual(parseAnswer("2x scale please", 4), { kind: "freeform", text: "2x scale please" });
+  assert.deepEqual(parseAnswer("8 bit era", 4), { kind: "freeform", text: "8 bit era" });
+});
+
+test("buildAnswer folds the note in and spells out any option numbers it mentions", () => {
+  const options = ["Triforce crests", "Font and border styles", "Sound effects"];
+  assert.equal(buildAnswer(options, 2, ""), "Font and border styles");
+  assert.equal(
+    buildAnswer(options, 2, "with some inspo from 3"),
+    'Font and border styles — plus, in their words: "with some inspo from 3" (3 = "Sound effects")'
+  );
+  // its own index and out-of-range numbers aren't glossed
+  assert.equal(
+    buildAnswer(options, 2, "like 2 but from the 90s"),
+    'Font and border styles — plus, in their words: "like 2 but from the 90s"'
+  );
+});
+
+test("joinOptions and listNumbers render a confirmed multi-pick", () => {
+  const options = ["a", "b", "c", "d"];
+  assert.equal(joinOptions(options, [2, 3, 4]), "b; c; d");
+  assert.equal(joinOptions(options, [2, 2, 9]), "b");
+  assert.equal(joinOptions(options, [7]), "");
+  assert.equal(listNumbers([2, 3, 4]), "2, 3 and 4");
+  assert.equal(listNumbers([2, 3]), "2 and 3");
+  assert.equal(listNumbers([2]), "2");
 });

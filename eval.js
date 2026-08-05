@@ -1,5 +1,9 @@
 #!/usr/bin/env node
+// The .env in the current directory wins (per-project overrides), then pb's own
+// .env fills in the gaps — dotenv never overwrites a var that's already set.
+// Without the second call, `pb` run from anywhere but this repo finds no key.
 require("dotenv").config({ quiet: true });
+require("dotenv").config({ path: require("path").join(__dirname, ".env"), quiet: true });
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const readline = require("readline");
 const { spawn, execSync } = require("child_process");
@@ -9,6 +13,7 @@ const path = require("path");
 const {
   resolveEffort, resolveContextFlags, formatProjectContext,
   validateScores, barLevel, safeJsonParse, parseOptimize,
+  parseAnswer, buildAnswer, joinOptions, listNumbers,
 } = require("./lib");
 
 if (process.platform === "win32") {
@@ -19,6 +24,9 @@ if (process.platform === "win32") {
 const PROVIDER = (process.env.PB_PROVIDER || "gemini").toLowerCase();
 const DEFAULT_MODELS = { gemini: "gemini-2.5-flash", anthropic: "claude-haiku-4-5-20251001" };
 const MODEL = process.env.PB_MODEL || DEFAULT_MODELS[PROVIDER] || DEFAULT_MODELS.gemini;
+
+// Questions added per "keep going" round at the end, on top of the effort budget.
+const EXTRA_QUESTIONS = 3;
 
 // Context about the project in the current working directory. Loaded once in
 // main() and folded into the question / optimize prompts so the tool is
@@ -66,10 +74,12 @@ function banner() {
 }
 
 function showOriginalPrompt(text) {
+  // Dimmed so the box around their words stays quieter than the section rules.
+  const edge = C.green + C.dim + "  " + fill("─", W - 2) + C.reset;
   console.log(g("  your prompt"));
-  console.log(g("  " + fill("·", W - 2)));
+  console.log(edge);
   console.log(C.white + "  " + text + C.reset);
-  console.log(g("  " + fill("·", W - 2)));
+  console.log(edge);
 }
 
 function bar(score) {
@@ -417,6 +427,15 @@ function printHelp() {
     "    --no-save             don't append this session to history",
     "    -h, --help            show this help",
     "",
+    "  Answering a question:",
+    "    2                     pick that option",
+    '    2 with a bit of 3     pick one and add your own steer',
+    "    anything else         just say it in your own words",
+    "    r / f                 different question / stop asking",
+    "",
+    "  At the end: [c] copy, [e] keep going (more questions or your own steer),",
+    "  [n] done.",
+    "",
     "  Project context:",
     "    Run pb from inside a project and it auto-loads context from the current",
     "    folder: .promptbuddy.md, then README.md, then package.json. Drop a",
@@ -504,35 +523,38 @@ async function main() {
   const history = [];
   const rejectedQuestions = [];
 
-  if (interactive) {
-    // Fetch the next usable question. Retries with rising temperature so a rejected
-    // question yields a genuinely different one (at temp 0 the model just repeats
-    // itself or gives up). Returns null only if the model truly can't produce
-    // another — the caller then moves on to optimize instead of crashing.
-    const fetchQuestion = async (preloaded) => {
-      if (preloaded && preloaded.question) return preloaded;
-      for (const t of [0, 0.7, 1.0]) {
-        let q;
-        try {
-          q = await withSpinner("Thinking of a question...", withRetry(() => getNextQuestion(userPrompt, history, rejectedQuestions, t)));
-        } catch (_) {
-          return null; // hard failure — degrade gracefully
-        }
-        if (q.done && history.length > 0) return null; // model has enough to work with
-        if (q.question) return q;
-        // empty / blocked response — bump temperature and try again
+  // Fetch the next usable question. Retries with rising temperature so a rejected
+  // question yields a genuinely different one (at temp 0 the model just repeats
+  // itself or gives up). Returns null only if the model truly can't produce
+  // another — the caller then moves on to optimize instead of crashing.
+  const fetchQuestion = async (preloaded) => {
+    if (preloaded && preloaded.question) return preloaded;
+    for (const t of [0, 0.7, 1.0]) {
+      let q;
+      try {
+        q = await withSpinner("Thinking of a question...", withRetry(() => getNextQuestion(userPrompt, history, rejectedQuestions, t)));
+      } catch (_) {
+        return null; // hard failure — degrade gracefully
       }
-      return null;
-    };
+      if (q.done && history.length > 0) return null; // model has enough to work with
+      if (q.question) return q;
+      // empty / blocked response — bump temperature and try again
+    }
+    return null;
+  };
 
-    let q = await fetchQuestion(firstQuestion);
-    while (q && history.length < maxAnswered) {
+  // Ask questions until the history reaches targetTotal, the model runs dry, or
+  // the user finishes. Called again by [e] keep going for another round.
+  const askQuestions = async (targetTotal, preloaded) => {
+    let q = await fetchQuestion(preloaded);
+    while (q && history.length < targetTotal) {
       const { question, options } = q;
 
       // Print the question block while tallying how many physical rows it spans,
       // so a rejected question can be erased in place.
       let blockRows = 0;
       const line = (colored, plain) => { console.log(colored); blockRows += rowsOf(plain); };
+      const hint = `         r   new question    f   finish    or "2 with a bit of 3"`;
 
       line(C.green + fill("─", W) + C.reset, fill("─", W));
       line("", "");
@@ -540,30 +562,62 @@ async function main() {
       line("", "");
       options.forEach((opt, idx) => line(g(`    ${idx + 1}.  `) + g(opt), `    ${idx + 1}.  ${opt}`));
       line(g(`    ${options.length + 1}.  Something else...`), `    ${options.length + 1}.  Something else...`);
-      line(g(`         r   new question`), `         r   new question`);
+      line(g(hint), hint);
 
-      const raw     = await ask(rl, C.green + "\n  ›  " + C.reset);
-      const trimmed = raw.trim();
-      const lower   = trimmed.toLowerCase();
+      let parsed  = parseAnswer(await ask(rl, C.green + "\n  ›  " + C.reset), options.length);
+      let answer  = null;   // set once we know what they meant
+      let control = null;   // "finish" | "reject"
+      let checks  = 0;      // how many times we've asked them to clarify
 
-      if (lower === "r") {
+      while (answer === null && control === null) {
+        if (parsed.kind === "finish" || parsed.kind === "reject") { control = parsed.kind; break; }
+        if (parsed.kind === "option")   { answer = buildAnswer(options, parsed.index, parsed.note); break; }
+        if (parsed.kind === "freeform") { answer = parsed.text; break; }
+        if (parsed.kind === "options") {
+          // "2-3-4" = all three. Taken at face value; the ✓ line below shows
+          // what got recorded. Only a set with nothing real in it needs a check.
+          const combined = joinOptions(options, parsed.numbers);
+          if (combined) { answer = combined; break; }
+          parsed = { kind: "unclear", numbers: parsed.numbers };
+          continue;
+        }
+        if (parsed.kind === "askFreeform") {
+          // They already chose "something else" — the next line is theirs, verbatim.
+          const typed = (await ask(rl, C.green + "  ›  " + C.reset)).trim();
+          if (typed) answer = typed;
+          else control = "finish"; // nothing to say -> stop asking
+          continue;
+        }
+
+        // Nothing usable — ask rather than guess. Three blank tries in a row
+        // means they're done typing, so stop rather than loop forever.
+        if (++checks > 2) { control = "finish"; break; }
+        const missing = parsed.kind === "unclear"
+          ? (parsed.numbers.length > 1 ? `options ${listNumbers(parsed.numbers)}` : `option ${parsed.numbers[0]}`)
+          : "";
+        const check = missing
+          ? `  ?  no ${missing} here — pick 1-${options.length + 1}, or say it in your own words`
+          : `  ?  didn't catch that — pick a number, or say it in your own words`;
+        console.log(g(check));
+        blockRows += rowsOf(check) + 1; // keep 'r' able to erase the whole block
+        parsed = parseAnswer(await ask(rl, C.green + "  ›  " + C.reset), options.length);
+      }
+
+      if (control === "finish") break;
+      if (control === "reject") {
         rejectedQuestions.push(question);
         eraseUp(blockRows + 2);    // wipe the rejected question + the input line
         q = await fetchQuestion(); // draw the next one in its place
         continue;
       }
 
-      const picked = parseInt(trimmed, 10);
-      let answer;
-      if (picked >= 1 && picked <= options.length) answer = options[picked - 1];
-      else if (picked === options.length + 1) answer = (await ask(rl, C.green + "  ›  " + C.reset)).trim();
-      else answer = trimmed;
-
       console.log(g("\n  ✓  " + answer + "\n"));
       history.push({ q: question, a: answer });
-      q = history.length < maxAnswered ? await fetchQuestion() : null;
+      q = history.length < targetTotal ? await fetchQuestion() : null;
     }
-  }
+  };
+
+  if (interactive) await askQuestions(maxAnswered, firstQuestion);
 
   // Ran out of questions before the user answered anything → no basis for a prompt.
   if (interactive && history.length === 0) {
@@ -599,20 +653,32 @@ async function main() {
 
     if (!interactive) break;
 
-    const choice = (await ask(rl, C.green + "\n  [r] refine   [c] copy   [s] done\n\n  ›  " + C.reset)).trim().toLowerCase();
+    const choice = (await ask(rl, C.green + "\n  [c] copy   [e] keep going   [n] done\n\n  ›  " + C.reset)).trim().toLowerCase();
 
     if (choice === "c") {
       try { await copyToClipboard(result.optimizedPrompt); console.log(g("\n  ✓  copied to clipboard")); }
       catch (_) { console.log(g("\n  couldn't access the clipboard on this system")); }
       continue;
     }
-    if (choice === "r") {
+
+    // Another pass: either their own steer, or a few more clarifying questions.
+    if (choice === "e") {
+      console.log(g("\n  what should change?") + C.dim + C.green + "   (enter = ask me more questions)" + C.reset);
+      const note = (await ask(rl, C.green + "\n  ›  " + C.reset)).trim();
+      if (note) {
+        refinements.push(note);
+        needOptimize = true;
+        continue;
+      }
+      const before = history.length;
       console.log();
-      const note = (await ask(rl, C.green + "  what to change?  ›  " + C.reset)).trim();
-      if (note) { refinements.push(note); console.log(g("\n  ✓  " + note + "\n")); needOptimize = true; }
+      await askQuestions(history.length + EXTRA_QUESTIONS);
+      if (history.length > before) { needOptimize = true; continue; }
+      console.log(g("\n  nothing more to ask — tell me what to change instead"));
       continue;
     }
-    break; // s / anything else = done
+
+    break; // n / anything else = done
   }
 
   if (rl) rl.close();
